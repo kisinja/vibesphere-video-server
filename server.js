@@ -1,6 +1,3 @@
-const dotenv = require("dotenv");
-dotenv.config();
-
 const { createServer } = require("http");
 const { Server } = require("socket.io");
 
@@ -8,36 +5,44 @@ const server = createServer();
 
 const io = new Server(server, {
     cors: {
-        origin: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",") : [],
+        origin: "*",
         methods: ["GET", "POST"],
-    }
+    },
 });
 
+// One waiting user at a time
 let waitingSocket = null;
 
-io.on("connection", (socket) => {
-    console.log("🔌 Connected: ", socket.id);
+// Active matches: socketId -> peerId
+const activeMatches = new Map();
 
-    socket.on("join_queue", () => {
+io.on("connection", (socket) => {
+    console.log("🔌 Connected:", socket.id);
+
+    socket.on("join-queue", () => {
         console.log("📥 join-queue:", socket.id);
 
-        // Already waiting → ignore
-        if (waitingSocket === socket.id) return;
+        // If user is already in a match, ignore
+        if (activeMatches.has(socket.id)) return;
 
-        if (waitingSocket) {
+        if (waitingSocket && waitingSocket !== socket.id) {
             const peer = waitingSocket;
             waitingSocket = null;
 
+            // Register match
+            activeMatches.set(socket.id, peer);
+            activeMatches.set(peer, socket.id);
+
             console.log("🤝 Matched:", peer, "<->", socket.id);
 
-            // Tell FIRST user to initiate
-            io.to(peer).emit("start_call", {
+            // First user initiates
+            io.to(peer).emit("start-call", {
                 peerId: socket.id,
                 initiator: true,
             });
 
-            // Tell SECOND user to wait
-            socket.emit("start_call", {
+            // Second user waits
+            socket.emit("start-call", {
                 peerId: peer,
                 initiator: false,
             });
@@ -48,30 +53,50 @@ io.on("connection", (socket) => {
     });
 
     socket.on("signal", ({ to, data }) => {
+        if (!io.sockets.sockets.has(to)) return;
+
         io.to(to).emit("signal", {
             from: socket.id,
             data,
         });
     });
 
-    socket.on('skip', () => {
+    socket.on("skip", () => {
         console.log("⏭️ Skip:", socket.id);
 
-        // Put user back in queue
-        if (waitingSocket !== socket.id) {
-            waitingSocket = socket.id;
+        const peer = activeMatches.get(socket.id);
+
+        // End current match
+        if (peer) {
+            activeMatches.delete(peer);
+            activeMatches.delete(socket.id);
+
+            io.to(peer).emit("user-left");
         }
+
+        // Rejoin queue cleanly
+        if (waitingSocket === socket.id) {
+            waitingSocket = null;
+        }
+
+        waitingSocket = socket.id;
     });
 
     socket.on("disconnect", () => {
         console.log("❌ Disconnected:", socket.id);
 
+        const peer = activeMatches.get(socket.id);
+
+        if (peer) {
+            activeMatches.delete(peer);
+            activeMatches.delete(socket.id);
+
+            io.to(peer).emit("user-left");
+        }
+
         if (waitingSocket === socket.id) {
             waitingSocket = null;
         }
-
-        // Notify peer if needed
-        socket.broadcast.emit("user-left", socket.id);
     });
 });
 
